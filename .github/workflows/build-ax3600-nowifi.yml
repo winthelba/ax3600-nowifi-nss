@@ -311,7 +311,7 @@ jobs:
             echo "=== collecting plugin apk packages ==="
             find bin/packages -type f \( \
               -name 'luci-app-ssr-plus-*.apk' -o -name 'luci-app-passwall-*.apk' -o -name 'luci-app-passwall2-*.apk' -o \
-              -name 'luci-i18n-ssr-plus-zh-cn-*.apk' \
+              -name 'luci-i18n-ssr-plus-zh-cn-*.apk' -o -name 'luci-i18n-passwall-zh-cn-*.apk' -o -name 'luci-i18n-passwall2-zh-cn-*.apk' \
             \) -exec cp -v {} ../artifacts/plugins/ \;
             # Bundle all shared proxy dependency packages (xray/sing-box/ss/ssr/geodata/...)
             ARCHDIR=$(ls -d bin/packages/aarch64_cortex-a53 2>/dev/null | head -n 1 || true)
@@ -335,7 +335,10 @@ jobs:
           cp bin/targets/qualcommax/ipq807x/*xiaomi_ax3600* ../artifacts/
           cp .config ../artifacts/config.ax3600-nowifi
           cd ../artifacts
-          sha256sum $(find . -maxdepth 2 -type f ! -name SHA256SUMS | sort) > SHA256SUMS
+          # checksums with flat basenames: GitHub release assets all land in one folder
+          find . -maxdepth 2 -type f ! -name SHA256SUMS | sort | while read -r f; do
+            echo "$(sha256sum "$f" | cut -d' ' -f1)  $(basename "$f")"
+          done > SHA256SUMS
           ls -lh
 
       - name: Upload build artifacts
