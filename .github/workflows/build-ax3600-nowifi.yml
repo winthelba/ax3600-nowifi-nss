@@ -12,14 +12,23 @@ on:
           - expand
           - stock
       create_release:
-        description: "Publish a GitHub Release with the images"
+        description: "Publish a GitHub Release with the images and plugin packages"
         required: false
         default: true
         type: boolean
+      config_only:
+        description: "Only update feeds + defconfig + verify (no compile)"
+        required: false
+        default: false
+        type: boolean
+  schedule:
+    # Every Sunday 02:00 UTC = 10:00 Asia/Shanghai
+    - cron: '0 2 * * 0'
   push:
     branches: [ main ]
     paths:
       - 'patches/**'
+      - 'scripts/**'
       - 'config/**'
       - '.github/workflows/build-ax3600-nowifi.yml'
 
@@ -47,10 +56,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
             gettext git libncurses-dev libssl-dev python3 python3-setuptools \
-            rsync unzip zlib1g-dev file wget swig libelf-dev zlib1g-dev ccache
+            rsync unzip zip zlib1g-dev file wget swig libelf-dev ccache \
+            patch xz-utils bzip2 cpio perl
           sudo apt-get clean
 
-      - name: Clone upstream LiBwrt 25.12-nss
+      - name: Clone latest upstream LiBwrt 25.12-nss
         run: |
           git clone --depth 1 --branch 25.12-nss https://github.com/LiBwrt/LibWrt.git openwrt
           cd openwrt
@@ -59,7 +69,29 @@ jobs:
 
       - name: Apply No-WiFi NSS patch
         run: |
-          patch -p1 -d openwrt < patches/0001-ax3600-nowifi-nss.patch
+          python3 scripts/apply-nowifi.py openwrt
+
+      - name: Add proxy plugin sources
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("openwrt/feeds.conf.default")
+          s = p.read_text(encoding="utf-8")
+          add = (
+              "src-git passwall_packages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git;main\n"
+              "src-git passwall_luci https://github.com/Openwrt-Passwall/openwrt-passwall.git;main\n"
+              "src-git passwall2_luci https://github.com/Openwrt-Passwall/openwrt-passwall2.git;main\n"
+          )
+          if "passwall_packages" not in s:
+              p.write_text(add + s, encoding="utf-8", newline="\n")
+          PY
+          # ssr-plus lives in fw876/helloworld; copy only the LuCI app, use
+          # passwall_packages for shared cores (xray/sing-box/ss/etc.) to avoid duplicates.
+          git clone --depth 1 https://github.com/fw876/helloworld.git /tmp/helloworld
+          mkdir -p openwrt/package/helloworld
+          cp -a /tmp/helloworld/luci-app-ssr-plus openwrt/package/helloworld/
+          echo "SSR_PLUS_COMMIT=$(git -C /tmp/helloworld rev-parse HEAD)" >> "$GITHUB_ENV"
+          cat openwrt/feeds.conf.default
 
       - name: Prepare .config
         run: |
@@ -68,19 +100,28 @@ jobs:
           python3 - "$LAYOUT" <<'PY'
           import re, sys
           p = "openwrt/.config"
-          dev = "xiaomi_ax3600-stock" if sys.argv[1] == "stock" else "xiaomi_ax3600"
+          layout = sys.argv[1]
+          dev = "xiaomi_ax3600-stock" if layout == "stock" else "xiaomi_ax3600"
           out = []
           for l in open(p, encoding="utf-8").read().splitlines():
+              if layout == "stock" and re.match(r'^CONFIG_PACKAGE_luci-(?:app|i18n)-(?:ssr-plus|passwall2?)\b', l):
+                  continue
               m = re.match(r'^(?:# )?(CONFIG_TARGET_(?:DEVICE_)?qualcommax_ipq807x_DEVICE_\S+)', l)
               if m:
                   out.append(f"# {m.group(1)} is not set")
               else:
                   out.append(l)
+          if layout == "stock":
+              # stock layout rootfs is only 35.75MB: do not bake proxy plugins into the image
+              for pkg in ("luci-app-ssr-plus", "luci-app-passwall", "luci-app-passwall2",
+                          "luci-i18n-ssr-plus-zh-cn", "luci-i18n-passwall-zh-cn", "luci-i18n-passwall2-zh-cn"):
+                  out.append(f"# CONFIG_PACKAGE_{pkg} is not set")
           out.append(f"CONFIG_TARGET_qualcommax_ipq807x_DEVICE_{dev}=y")
           open(p, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
           PY
           echo "LAYOUT=$LAYOUT" >> "$GITHUB_ENV"
-          # save disk space: .git no longer needed after patch
+          if [ "$LAYOUT" = "expand" ]; then echo "WITH_PLUGINS=1" >> "$GITHUB_ENV"; else echo "WITH_PLUGINS=0" >> "$GITHUB_ENV"; fi
+          # save disk space: .git no longer needed after patching
           rm -rf openwrt/.git
           df -h .
 
@@ -88,6 +129,9 @@ jobs:
         run: |
           cd openwrt
           ./scripts/feeds update -a
+          for f in passwall_packages passwall_luci passwall2_luci; do
+            echo "$(echo "$f" | tr 'a-z' 'A-Z')_COMMIT=$(git -C "feeds/$f" rev-parse HEAD)" >> "$GITHUB_ENV"
+          done
           ./scripts/feeds install -a
           make defconfig
           # Upstream ipq807x defaults to 1024MB / NSS HIGH; AX3600 has 512MB RAM.
@@ -109,7 +153,7 @@ jobs:
           PY
           make oldconfig
 
-      - name: Verify config (no WiFi, NSS enabled, 512MB profile)
+      - name: Verify config (no WiFi, NSS enabled, 512MB profile, proxy plugins)
         run: |
           cd openwrt
           echo "=== WiFi symbols that MUST be absent ==="
@@ -130,24 +174,50 @@ jobs:
           grep '^CONFIG_TARGET_qualcommax_ipq807x_DEVICE_xiaomi_ax3600' .config || {
             echo "::error::Target device not selected"; exit 1;
           }
+          if [ "$WITH_PLUGINS" = "1" ]; then
+            echo "=== Proxy plugins that MUST be selected ==="
+            for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2; do
+              grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
+                echo "::error::${p} is not selected in .config"; exit 1;
+              }
+            done
+            echo "=== Selected plugin options ==="
+            grep -E '^CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|luci-i18n-(ssr-plus|passwall2?)-zh-cn)(_|=| is)' .config | head -n 80 || true
+          else
+            echo "=== stock layout: proxy plugins intentionally disabled (rootfs too small) ==="
+          fi
           df -h .
 
+      - name: Upload config (config_only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.config_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: config-only-${{ github.run_number }}
+          path: |
+            openwrt/.config
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Download sources
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.config_only }}
         run: |
           cd openwrt
           make download -j8 || make download -j1 V=s
 
-      - name: Build firmware
+      - name: Build firmware and plugin packages
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.config_only }}
         run: |
           cd openwrt
-          make -j$(nproc) || make -j1 V=s
+          set -o pipefail
+          make -j$(nproc) V=s 2>&1 | tee /tmp/build.log
           df -h .
 
       - name: Collect and verify artifacts
         id: collect
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.config_only }}
         run: |
           set -e
-          mkdir -p artifacts
+          mkdir -p artifacts/plugins
           cd openwrt
           echo "=== built images ==="
           ls -lh bin/targets/qualcommax/ipq807x/*xiaomi_ax3600*
@@ -163,13 +233,46 @@ jobs:
           grep -iE '(qca-nss|kmod-nss-ifb|nss-firmware|sqm-scripts-nss)' "$MAN" || {
             echo "::error::No NSS packages found in built manifest"; exit 1;
           }
+          if [ "$WITH_PLUGINS" = "1" ]; then
+            echo "=== proxy plugins in manifest ==="
+            for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2; do
+              grep -q "^${p} - " "$MAN" || {
+                echo "::error::${p} missing from built manifest"; exit 1;
+              }
+            done
+            grep -E '^(luci-app-(ssr-plus|passwall2?)|luci-i18n-(ssr-plus|passwall2?)-zh-cn|xray-core|sing-box|shadowsocks-rust-sslocal|shadowsocksr-libev-ssr-redir) - ' "$MAN"
+            echo "=== collecting plugin apk packages ==="
+            find bin/packages -type f \( \
+              -name 'luci-app-ssr-plus-*.apk' -o -name 'luci-app-passwall-*.apk' -o -name 'luci-app-passwall2-*.apk' -o \
+              -name 'luci-i18n-ssr-plus-zh-cn-*.apk' -o -name 'luci-i18n-passwall-zh-cn-*.apk' -o -name 'luci-i18n-passwall2-zh-cn-*.apk' \
+            \) -exec cp -v {} ../artifacts/plugins/ \;
+            # Bundle all shared proxy dependency packages (xray/sing-box/ss/ssr/geodata/...)
+            ARCHDIR=$(ls -d bin/packages/aarch64_cortex-a53 2>/dev/null | head -n 1 || true)
+            if [ -n "$ARCHDIR" ]; then
+              cd "$ARCHDIR"
+              zip -q -r "$GITHUB_WORKSPACE/artifacts/plugins/plugin-deps-aarch64_cortex-a53.zip" \
+                passwall_packages passwall_luci passwall2_luci 2>/dev/null || true
+              cd "$OLDPWD"
+            fi
+            ls -lh ../artifacts/plugins/
+            {
+              echo "plugin_info<<EOF"
+              grep -E '^(luci-app-(ssr-plus|passwall2?)|luci-i18n-(ssr-plus|passwall2?)-zh-cn|xray-core|sing-box|shadowsocks-rust-sslocal|shadowsocksr-libev-ssr-redir) - ' "$MAN"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "plugin_info<<EOF" >> "$GITHUB_OUTPUT"
+            echo "stock layout: proxy plugins not included (rootfs limit)" >> "$GITHUB_OUTPUT"
+            echo "EOF" >> "$GITHUB_OUTPUT"
+          fi
           cp bin/targets/qualcommax/ipq807x/*xiaomi_ax3600* ../artifacts/
           cp .config ../artifacts/config.ax3600-nowifi
           cd ../artifacts
-          sha256sum * > SHA256SUMS
+          sha256sum $(find . -maxdepth 2 -type f ! -name SHA256SUMS | sort) > SHA256SUMS
           ls -lh
 
       - name: Upload build artifacts
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.config_only }}
         uses: actions/upload-artifact@v4
         with:
           name: ax3600-nowifi-nss-${{ env.LAYOUT }}-${{ github.run_number }}
@@ -187,7 +290,7 @@ jobs:
           retention-days: 7
 
       - name: Publish release
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+        if: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.create_release)) && (github.event_name != 'workflow_dispatch' || !inputs.config_only) }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ax3600-nowifi-nss-${{ env.LAYOUT }}-${{ github.run_number }}
@@ -195,12 +298,23 @@ jobs:
           body: |
             Xiaomi AX3600 No-WiFi + NSS/ECM wired hardware offload firmware.
 
-            - Base: LiBwrt/LibWrt `25.12-nss` @ `${{ env.UPSTREAM_COMMIT }}` (kernel 6.12, NSS 11.4.0.5)
+            - Base: LiBwrt/LibWrt `25.12-nss` @ `${{ env.UPSTREAM_COMMIT }}` (kernel 6.12)
             - Layout: `${{ env.LAYOUT }}` (`xiaomi_ax3600` = OpenWrt expand, `xiaomi_ax3600-stock` = stock/custom U-Boot)
             - Memory profile: `IPQ_MEM_PROFILE_512` + `NSS_MEM_PROFILE_MEDIUM` (512MB)
             - WiFi: ath10k/ath11k/wpad/ipq-wifi removed; NSS WiFi offload disabled
             - Wired offload: `qca-nss-drv` + `ECM` + bridge/PPPoE/VLAN/qdisc + `sqm-scripts-nss`
+            - Proxy plugins (expand layout, preinstalled in image + `.apk` in `plugins/`):
+              `luci-app-ssr-plus`, `luci-app-passwall`, `luci-app-passwall2`
+              - helloworld @ `${{ env.SSR_PLUS_COMMIT }}`
+              - passwall-packages @ `${{ env.PASSWALL_PACKAGES_COMMIT }}`
+              - passwall @ `${{ env.PASSWALL_LUCI_COMMIT }}`
+              - passwall2 @ `${{ env.PASSWALL2_LUCI_COMMIT }}`
             - Default IP: 192.168.1.1
+
+            Installed plugin versions:
+            ```
+            ${{ steps.collect.outputs.plugin_info }}
+            ```
 
             Flash: verify `/proc/mtd` first; use `sysupgrade -n` (no config keep).
             After boot: keep firewall4 flow offloading OFF (conflicts with ECM).
