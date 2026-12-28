@@ -93,18 +93,24 @@ jobs:
           echo "SSR_PLUS_COMMIT=$(git -C /tmp/helloworld rev-parse HEAD)" >> "$GITHUB_ENV"
           cat openwrt/feeds.conf.default
 
-      - name: Prepare .config
+      - name: Prepare .config seed
         run: |
-          cp config/ax3600-nowifi.seed openwrt/.config
           LAYOUT="${{ inputs.layout || 'expand' }}"
           python3 - "$LAYOUT" <<'PY'
           import re, sys
-          p = "openwrt/.config"
           layout = sys.argv[1]
           dev = "xiaomi_ax3600-stock" if layout == "stock" else "xiaomi_ax3600"
+          src = open("config/ax3600-nowifi.seed", encoding="utf-8").read().splitlines()
           out = []
-          for l in open(p, encoding="utf-8").read().splitlines():
-              if layout == "stock" and re.match(r'^CONFIG_PACKAGE_luci-(?:app|i18n)-(?:ssr-plus|passwall2?)\b', l):
+          in_plugins = False
+          for l in src:
+              if l.startswith("# ---- Proxy plugins"):
+                  in_plugins = True
+                  if layout == "stock":
+                      continue
+              elif in_plugins and l.startswith("# Note:"):
+                  in_plugins = False
+              if layout == "stock" and in_plugins:
                   continue
               m = re.match(r'^(?:# )?(CONFIG_TARGET_(?:DEVICE_)?qualcommax_ipq807x_DEVICE_\S+)', l)
               if m:
@@ -112,12 +118,16 @@ jobs:
               else:
                   out.append(l)
           if layout == "stock":
-              # stock layout rootfs is only 35.75MB: do not bake proxy plugins into the image
-              for pkg in ("luci-app-ssr-plus", "luci-app-passwall", "luci-app-passwall2",
-                          "luci-i18n-ssr-plus-zh-cn", "luci-i18n-passwall-zh-cn", "luci-i18n-passwall2-zh-cn"):
+              # stock layout rootfs is only 35.75MB: no proxy plugins / cores at all
+              for pkg in ("luci-app-ssr-plus", "luci-i18n-ssr-plus-zh-cn",
+                          "luci-app-passwall", "luci-app-passwall2"):
                   out.append(f"# CONFIG_PACKAGE_{pkg} is not set")
           out.append(f"CONFIG_TARGET_qualcommax_ipq807x_DEVICE_{dev}=y")
-          open(p, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+          # NOTE: do NOT write .config yet. `scripts/feeds update` runs an internal
+          # `make defconfig`, and any symbol from a not-yet-installed feed would be
+          # treated as unknown and silently dropped from .config. The seed is applied
+          # only after `feeds install -a` (see next step).
+          open("openwrt/.config.seed", "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
           PY
           echo "LAYOUT=$LAYOUT" >> "$GITHUB_ENV"
           if [ "$LAYOUT" = "expand" ]; then echo "WITH_PLUGINS=1" >> "$GITHUB_ENV"; else echo "WITH_PLUGINS=0" >> "$GITHUB_ENV"; fi
@@ -128,21 +138,20 @@ jobs:
       - name: Install feeds and defconfig
         run: |
           cd openwrt
+          # Keep .config absent while feeds are updated/installed: scripts/feeds calls
+          # `make defconfig` internally (refresh_config), which would strip every symbol
+          # belonging to a feed that is not installed yet.
+          rm -f .config
           ./scripts/feeds update -a
           for f in passwall_packages passwall_luci passwall2_luci; do
             echo "$(echo "$f" | tr 'a-z' 'A-Z')_COMMIT=$(git -C "feeds/$f" rev-parse HEAD)" >> "$GITHUB_ENV"
           done
           ./scripts/feeds install -a
+          cp .config.seed .config
           make defconfig
           cp .config /tmp/config.after-defconfig
           echo "=== after defconfig: plugin symbols ==="
-          grep -E '^#? ?CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|coreutils-base64|coreutils-nohup|unzip|haproxy|smartdns|sing-box|geoview|dns2socks|tcping)=' /tmp/config.after-defconfig || true
-          echo "=== tmp dir ==="
-          ls -la tmp | head -n 30 || true
-          echo "=== unzip kconfig ==="
-          grep -n -A10 'config PACKAGE_unzip' tmp/.config-package.in 2>&1 | head -n 30 || true
-          echo "=== passwall kconfig ==="
-          grep -n -A12 'config PACKAGE_luci-app-passwall$' tmp/.config-package.in 2>&1 | head -n 30 || true
+          grep -E '^CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|coreutils-base64|coreutils-nohup|unzip|haproxy|smartdns|sing-box|geoview|dns2socks|tcping|sqm-scripts-nss|luci-app-sqm)=' /tmp/config.after-defconfig || true
           # Upstream ipq807x defaults to 1024MB / NSS HIGH; AX3600 has 512MB RAM.
           python3 - <<'PY'
           p = ".config"
@@ -184,21 +193,36 @@ jobs:
             echo "::error::Target device not selected"; exit 1;
           }
           if [ "$WITH_PLUGINS" = "1" ]; then
-            echo "=== Proxy plugins that MUST be selected ==="
-            for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2; do
-              grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
-                echo "::error::${p} is not selected in .config"
-                echo "--- debug: plugin-related .config lines ---"
-                grep -E '^#? ?CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|coreutils-base64|coreutils-nohup|unzip|haproxy|smartdns|sing-box|geoview|dns2socks|tcping)' .config || true
-                echo "--- debug: generated kconfig for package ---"
-                grep -n -A14 "^config PACKAGE_${p}$" tmp/.config-package.in 2>/dev/null || true
-                exit 1;
-              }
+            echo "=== Proxy plugins and dependencies that MUST be selected ==="
+            REQUIRED="luci-app-ssr-plus luci-i18n-ssr-plus-zh-cn luci-app-passwall luci-app-passwall2 \
+              xray-core sing-box shadowsocks-rust-sslocal shadowsocksr-libev-ssr-local shadowsocksr-libev-ssr-redir \
+              simple-obfs-client v2ray-plugin v2ray-geoip v2ray-geosite chinadns-ng dns2socks tcping geoview \
+              haproxy smartdns unzip curl coreutils-base64 coreutils-nohup coreutils-timeout microsocks ipt2socks \
+              dnsmasq-full ip-full lua libuci-lua luci-compat luci-lib-jsonc lyaml resolveip ucode-mod-fs \
+              sqm-scripts-nss luci-app-sqm"
+            missing=0
+            for p in $REQUIRED; do
+              if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
+                echo "  OK   $p"
+              else
+                echo "  MISS $p"
+                missing=1
+              fi
             done
+            if [ "$missing" = "1" ]; then
+              echo "::error::Some required packages are not selected in .config"
+              echo "--- debug: .config lines for required packages ---"
+              for p in $REQUIRED; do grep -E "^(# )?CONFIG_PACKAGE_${p}(=| is)" .config || echo "  (absent) $p"; done
+              exit 1
+            fi
             echo "=== Selected plugin options ==="
-            grep -E '^CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|luci-i18n-(ssr-plus|passwall2?)-zh-cn)(_|=| is)' .config | head -n 80 || true
+            grep -E '^CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|luci-i18n-ssr-plus-zh-cn)(_|=| is)' .config | head -n 80 || true
           else
             echo "=== stock layout: proxy plugins intentionally disabled (rootfs too small) ==="
+            if grep -qE '^CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|xray-core|sing-box|shadowsocks-rust-sslocal)=y$' .config; then
+              echo "::error::proxy packages leaked into stock layout .config"
+              exit 1
+            fi
           fi
           df -h .
 
@@ -250,18 +274,23 @@ jobs:
           grep -iE '(qca-nss|kmod-nss-ifb|nss-firmware|sqm-scripts-nss)' "$MAN" || {
             echo "::error::No NSS packages found in built manifest"; exit 1;
           }
+          for p in sqm-scripts-nss luci-app-sqm; do
+            grep -q "^${p} - " "$MAN" || { echo "::error::${p} missing from built manifest"; exit 1; }
+          done
           if [ "$WITH_PLUGINS" = "1" ]; then
             echo "=== proxy plugins in manifest ==="
-            for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2; do
+            for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2 \
+                     xray-core sing-box shadowsocks-rust-sslocal shadowsocksr-libev-ssr-local \
+                     chinadns-ng dns2socks tcping geoview haproxy smartdns unzip; do
               grep -q "^${p} - " "$MAN" || {
                 echo "::error::${p} missing from built manifest"; exit 1;
               }
             done
-            grep -E '^(luci-app-(ssr-plus|passwall2?)|luci-i18n-(ssr-plus|passwall2?)-zh-cn|xray-core|sing-box|shadowsocks-rust-sslocal|shadowsocksr-libev-ssr-redir) - ' "$MAN"
+            grep -E '^(luci-app-(ssr-plus|passwall2?)|luci-i18n-ssr-plus-zh-cn|xray-core|sing-box|shadowsocks-rust-sslocal|shadowsocksr-libev-ssr-redir) - ' "$MAN"
             echo "=== collecting plugin apk packages ==="
             find bin/packages -type f \( \
               -name 'luci-app-ssr-plus-*.apk' -o -name 'luci-app-passwall-*.apk' -o -name 'luci-app-passwall2-*.apk' -o \
-              -name 'luci-i18n-ssr-plus-zh-cn-*.apk' -o -name 'luci-i18n-passwall-zh-cn-*.apk' -o -name 'luci-i18n-passwall2-zh-cn-*.apk' \
+              -name 'luci-i18n-ssr-plus-zh-cn-*.apk' \
             \) -exec cp -v {} ../artifacts/plugins/ \;
             # Bundle all shared proxy dependency packages (xray/sing-box/ss/ssr/geodata/...)
             ARCHDIR=$(ls -d bin/packages/aarch64_cortex-a53 2>/dev/null | head -n 1 || true)
@@ -336,4 +365,6 @@ jobs:
 
             Flash: verify `/proc/mtd` first; use `sysupgrade -n` (no config keep).
             After boot: keep firewall4 flow offloading OFF (conflicts with ECM).
-          files: artifacts/*
+          files: |
+            artifacts/*
+            artifacts/plugins/*
