@@ -71,12 +71,12 @@ jobs:
           dev = "xiaomi_ax3600-stock" if sys.argv[1] == "stock" else "xiaomi_ax3600"
           out = []
           for l in open(p, encoding="utf-8").read().splitlines():
-              m = re.match(r'^(?:# )?(CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_\S+)', l)
+              m = re.match(r'^(?:# )?(CONFIG_TARGET_(?:DEVICE_)?qualcommax_ipq807x_DEVICE_\S+)', l)
               if m:
                   out.append(f"# {m.group(1)} is not set")
               else:
                   out.append(l)
-          out.append(f"CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_{dev}=y")
+          out.append(f"CONFIG_TARGET_qualcommax_ipq807x_DEVICE_{dev}=y")
           open(p, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
           PY
           echo "LAYOUT=$LAYOUT" >> "$GITHUB_ENV"
@@ -99,12 +99,16 @@ jobs:
             echo "::error::WiFi package leaked into .config"
             exit 1
           fi
+          echo "=== NSS memory profile lines ==="
+          grep -i 'NSS_MEM_PROFILE' .config || true
           echo "=== NSS symbols that MUST be present ==="
           grep -E '^CONFIG_(NSS_MEM_PROFILE_MEDIUM|PACKAGE_kmod-qca-nss-drv|PACKAGE_kmod-qca-nss-ecm|PACKAGE_nss-firmware-ipq807x)=y' .config || {
             echo "::error::NSS offload missing from .config"; exit 1;
           }
           echo "=== Target device ==="
-          grep '^CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600' .config
+          grep '^CONFIG_TARGET_qualcommax_ipq807x_DEVICE_xiaomi_ax3600' .config || {
+            echo "::error::Target device not selected"; exit 1;
+          }
           df -h .
 
       - name: Download sources
@@ -147,6 +151,15 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
           retention-days: 30
+
+      - name: Upload debug .config on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-config-${{ github.run_number }}
+          path: openwrt/.config
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Publish release
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
