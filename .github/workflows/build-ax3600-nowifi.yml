@@ -178,7 +178,10 @@ jobs:
             echo "=== Proxy plugins that MUST be selected ==="
             for p in luci-app-ssr-plus luci-app-passwall luci-app-passwall2; do
               grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
-                echo "::error::${p} is not selected in .config"; exit 1;
+                echo "::error::${p} is not selected in .config"
+                echo "--- debug: plugin-related .config lines ---"
+                grep -E 'passwall|ssr-plus|luci-compat|lua|libuci-lua|lyaml|chinadns|dnsmasq-full|ip-full|coreutils|curl|resolveip|tcping|microsocks|ipt2socks|dns2socks' .config | head -n 80 || true
+                exit 1;
               }
             done
             echo "=== Selected plugin options ==="
@@ -195,6 +198,7 @@ jobs:
           name: config-only-${{ github.run_number }}
           path: |
             openwrt/.config
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
 
@@ -286,6 +290,7 @@ jobs:
         with:
           name: debug-config-${{ github.run_number }}
           path: openwrt/.config
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
 
