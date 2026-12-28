@@ -65,12 +65,20 @@ jobs:
         run: |
           cp config/ax3600-nowifi.seed openwrt/.config
           LAYOUT="${{ inputs.layout || 'expand' }}"
-          if [ "$LAYOUT" = "stock" ]; then
-            sed -i \
-              -e 's/^CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600=y/# CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600 is not set/' \
-              -e 's/^# CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600-stock is not set/CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600-stock=y/' \
-              openwrt/.config
-          fi
+          python3 - "$LAYOUT" <<'PY'
+          import re, sys
+          p = "openwrt/.config"
+          dev = "xiaomi_ax3600-stock" if sys.argv[1] == "stock" else "xiaomi_ax3600"
+          out = []
+          for l in open(p, encoding="utf-8").read().splitlines():
+              m = re.match(r'^(?:# )?(CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_\S+)', l)
+              if m:
+                  out.append(f"# {m.group(1)} is not set")
+              else:
+                  out.append(l)
+          out.append(f"CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_{dev}=y")
+          open(p, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+          PY
           echo "LAYOUT=$LAYOUT" >> "$GITHUB_ENV"
           # save disk space: .git no longer needed after patch
           rm -rf openwrt/.git
