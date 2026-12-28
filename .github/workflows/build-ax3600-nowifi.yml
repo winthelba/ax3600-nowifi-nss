@@ -1,0 +1,161 @@
+name: Build AX3600 No-WiFi NSS
+
+on:
+  workflow_dispatch:
+    inputs:
+      layout:
+        description: "Partition layout"
+        required: true
+        default: "expand"
+        type: choice
+        options:
+          - expand
+          - stock
+      create_release:
+        description: "Publish a GitHub Release with the images"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [ main ]
+    paths:
+      - 'patches/**'
+      - 'config/**'
+      - '.github/workflows/build-ax3600-nowifi.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ax3600-nowifi-nss
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout build recipes
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3 python3-setuptools \
+            rsync unzip zlib1g-dev file wget swig libelf-dev zlib1g-dev ccache
+          sudo apt-get clean
+
+      - name: Clone upstream LiBwrt 25.12-nss
+        run: |
+          git clone --depth 1 --branch 25.12-nss https://github.com/LiBwrt/LibWrt.git openwrt
+          cd openwrt
+          echo "UPSTREAM_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Apply No-WiFi NSS patch
+        run: |
+          patch -p1 -d openwrt < patches/0001-ax3600-nowifi-nss.patch
+
+      - name: Prepare .config
+        run: |
+          cp config/ax3600-nowifi.seed openwrt/.config
+          LAYOUT="${{ inputs.layout || 'expand' }}"
+          if [ "$LAYOUT" = "stock" ]; then
+            sed -i \
+              -e 's/^CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600=y/# CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600 is not set/' \
+              -e 's/^# CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600-stock is not set/CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600-stock=y/' \
+              openwrt/.config
+          fi
+          echo "LAYOUT=$LAYOUT" >> "$GITHUB_ENV"
+          # save disk space: .git no longer needed after patch
+          rm -rf openwrt/.git
+          df -h .
+
+      - name: Install feeds and defconfig
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          make defconfig
+
+      - name: Verify config (no WiFi, NSS enabled, 512MB profile)
+        run: |
+          cd openwrt
+          echo "=== WiFi symbols that MUST be absent ==="
+          if grep -E '^CONFIG_PACKAGE_(kmod-ath|kmod-mac80211|kmod-cfg80211|ath10k|ath11k|wpad|hostapd|wifi-scripts|ipq-wifi|kmod-qca-nss-drv-wifi-meshmgr)' .config; then
+            echo "::error::WiFi package leaked into .config"
+            exit 1
+          fi
+          echo "=== NSS symbols that MUST be present ==="
+          grep -E '^CONFIG_(NSS_MEM_PROFILE_MEDIUM|PACKAGE_kmod-qca-nss-drv|PACKAGE_kmod-qca-nss-ecm|PACKAGE_nss-firmware-ipq807x)=y' .config || {
+            echo "::error::NSS offload missing from .config"; exit 1;
+          }
+          echo "=== Target device ==="
+          grep '^CONFIG_TARGET_DEVICE_qualcommax_ipq807x_DEVICE_xiaomi_ax3600' .config
+          df -h .
+
+      - name: Download sources
+        run: |
+          cd openwrt
+          make download -j8 || make download -j1 V=s
+
+      - name: Build firmware
+        run: |
+          cd openwrt
+          make -j$(nproc) || make -j1 V=s
+          df -h .
+
+      - name: Collect and verify artifacts
+        id: collect
+        run: |
+          set -e
+          mkdir -p artifacts
+          cd openwrt
+          echo "=== built images ==="
+          ls -lh bin/targets/qualcommax/ipq807x/*xiaomi_ax3600*
+          echo "=== manifest check (must be empty) ==="
+          if grep -hE '^(kmod-ath|kmod-mac80211|kmod-cfg80211|ath10k|ath11k|wpad|hostapd|wifi-scripts|ipq-wifi)' bin/targets/qualcommax/ipq807x/packages/*.manifest; then
+            echo "::error::WiFi package found in built manifest"
+            exit 1
+          fi
+          echo "=== NSS packages in manifest ==="
+          grep -hE '^(kmod-qca-nss|kmod-nss-ifb|nss-firmware|sqm-scripts-nss)' bin/targets/qualcommax/ipq807x/packages/*.manifest
+          cp bin/targets/qualcommax/ipq807x/*xiaomi_ax3600* ../artifacts/
+          cp bin/targets/qualcommax/ipq807x/packages/*.manifest ../artifacts/
+          cp .config ../artifacts/config.ax3600-nowifi
+          cd ../artifacts
+          sha256sum * > SHA256SUMS
+          ls -lh
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ax3600-nowifi-nss-${{ env.LAYOUT }}-${{ github.run_number }}
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ax3600-nowifi-nss-${{ env.LAYOUT }}-${{ github.run_number }}
+          name: AX3600 No-WiFi NSS (${{ env.LAYOUT }} layout, ${{ github.run_number }})
+          body: |
+            Xiaomi AX3600 No-WiFi + NSS/ECM wired hardware offload firmware.
+
+            - Base: LiBwrt/LibWrt `25.12-nss` @ `${{ env.UPSTREAM_COMMIT }}` (kernel 6.12, NSS 12.5)
+            - Layout: `${{ env.LAYOUT }}` (`xiaomi_ax3600` = OpenWrt expand, `xiaomi_ax3600-stock` = stock/custom U-Boot)
+            - Memory profile: `NSS_MEM_PROFILE_MEDIUM` (512MB)
+            - WiFi: ath10k/ath11k/wpad/ipq-wifi removed; NSS WiFi offload disabled
+            - Wired offload: `qca-nss-drv` + `ECM` + bridge/PPPoE/VLAN/qdisc + `sqm-scripts-nss`
+            - Default IP: 192.168.1.1
+
+            Flash: verify `/proc/mtd` first; use `sysupgrade -n` (no config keep).
+            After boot: keep firewall4 flow offloading OFF (conflicts with ECM).
+          files: artifacts/*
