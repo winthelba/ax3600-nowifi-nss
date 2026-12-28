@@ -134,6 +134,15 @@ jobs:
           done
           ./scripts/feeds install -a
           make defconfig
+          cp .config /tmp/config.after-defconfig
+          echo "=== after defconfig: plugin symbols ==="
+          grep -E '^#? ?CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|coreutils-base64|coreutils-nohup|unzip|haproxy|smartdns|sing-box|geoview|dns2socks|tcping)=' /tmp/config.after-defconfig || true
+          echo "=== tmp dir ==="
+          ls -la tmp | head -n 30 || true
+          echo "=== unzip kconfig ==="
+          grep -n -A10 'config PACKAGE_unzip' tmp/.config-package.in 2>&1 | head -n 30 || true
+          echo "=== passwall kconfig ==="
+          grep -n -A12 'config PACKAGE_luci-app-passwall$' tmp/.config-package.in 2>&1 | head -n 30 || true
           # Upstream ipq807x defaults to 1024MB / NSS HIGH; AX3600 has 512MB RAM.
           python3 - <<'PY'
           p = ".config"
