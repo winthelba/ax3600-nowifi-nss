@@ -143,6 +143,27 @@ jobs:
           # belonging to a feed that is not installed yet.
           rm -f .config
           ./scripts/feeds update -a
+          # passwall-packages tracks bleeding-edge Xray: >= 26.10 has `go 1.27` in go.mod,
+          # but the packages feed ships golang 1.26 (GOTOOLCHAIN=local) and fails with
+          # "go.mod requires go >= 1.27". Pin Xray to 26.3.27, the newest release whose
+          # go.mod still requires go 1.26 (verified on XTLS/Xray-core v26.3.27).
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("feeds/passwall_packages/xray-core/Makefile")
+          if p.exists():
+              s = p.read_text(encoding="utf-8")
+              cur = re.search(r'^PKG_VERSION:=(\S+)', s, re.M).group(1)
+              pin, h = "26.3.27", "992a4997e6bb846d11469435d687f99ef812fcde1e0a009bb8e95189ea20331d"
+              if cur != pin:
+                  s = re.sub(r'^PKG_VERSION:=.*$', f'PKG_VERSION:={pin}', s, flags=re.M)
+                  s = re.sub(r'^PKG_HASH:=.*$', f'PKG_HASH:={h}', s, flags=re.M)
+                  s = re.sub(r'^PKG_RELEASE:=.*$', 'PKG_RELEASE:=1', s, flags=re.M)
+                  p.write_text(s, encoding="utf-8", newline="\n")
+              print(f"xray-core: upstream={cur} -> build={pin} (go 1.26 compatible)")
+          else:
+              print("WARNING: feeds/passwall_packages/xray-core/Makefile not found")
+          PY
           for f in passwall_packages passwall_luci passwall2_luci; do
             echo "$(echo "$f" | tr 'a-z' 'A-Z')_COMMIT=$(git -C "feeds/$f" rev-parse HEAD)" >> "$GITHUB_ENV"
           done
@@ -326,12 +347,22 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload debug .config on failure
+      - name: Collect failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p debug
+          cp openwrt/.config debug/config 2>/dev/null || true
+          cp openwrt/.config.seed debug/config.seed 2>/dev/null || true
+          tail -n 800 /tmp/build.log > debug/build-tail.log 2>/dev/null || true
+          grep -nE 'ERROR: package|failed to build|requires go|Error [0-9]+$|\*\*\* \[' /tmp/build.log | tail -n 150 > debug/build-errors.log 2>/dev/null || true
+          ls -la debug || true
+
+      - name: Upload debug logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: debug-config-${{ github.run_number }}
-          path: openwrt/.config
+          name: debug-${{ github.run_number }}
+          path: debug/*
           include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
@@ -356,6 +387,7 @@ jobs:
               - passwall-packages @ `${{ env.PASSWALL_PACKAGES_COMMIT }}`
               - passwall @ `${{ env.PASSWALL_LUCI_COMMIT }}`
               - passwall2 @ `${{ env.PASSWALL2_LUCI_COMMIT }}`
+              - Xray-core pinned to `26.3.27` (newer releases need Go 1.27, tree ships Go 1.26)
             - Default IP: 192.168.1.1
 
             Installed plugin versions:
