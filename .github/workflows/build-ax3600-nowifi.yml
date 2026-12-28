@@ -180,7 +180,9 @@ jobs:
               grep -q "^CONFIG_PACKAGE_${p}=y$" .config || {
                 echo "::error::${p} is not selected in .config"
                 echo "--- debug: plugin-related .config lines ---"
-                grep -E 'passwall|ssr-plus|luci-compat|lua|libuci-lua|lyaml|chinadns|dnsmasq-full|ip-full|coreutils|curl|resolveip|tcping|microsocks|ipt2socks|dns2socks' .config | head -n 80 || true
+                grep -E '^#? ?CONFIG_PACKAGE_(luci-app-(ssr-plus|passwall2?)|coreutils-base64|coreutils-nohup|unzip|haproxy|smartdns|sing-box|geoview|dns2socks|tcping)' .config || true
+                echo "--- debug: generated kconfig for package ---"
+                grep -n -A14 "^config PACKAGE_${p}$" tmp/.config-package.in 2>/dev/null || true
                 exit 1;
               }
             done
@@ -198,6 +200,8 @@ jobs:
           name: config-only-${{ github.run_number }}
           path: |
             openwrt/.config
+            openwrt/tmp/.config-package.in
+            openwrt/tmp/.packageinfo
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
