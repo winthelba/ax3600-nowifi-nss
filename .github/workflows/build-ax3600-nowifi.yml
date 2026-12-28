@@ -130,15 +130,19 @@ jobs:
           cd openwrt
           echo "=== built images ==="
           ls -lh bin/targets/qualcommax/ipq807x/*xiaomi_ax3600*
-          echo "=== manifest check (must be empty) ==="
-          if grep -hE '^(kmod-ath|kmod-mac80211|kmod-cfg80211|ath10k|ath11k|wpad|hostapd|wifi-scripts|ipq-wifi)' bin/targets/qualcommax/ipq807x/packages/*.manifest; then
+          MAN=$(ls bin/targets/qualcommax/ipq807x/*.manifest | head -n 1)
+          echo "=== manifest: $MAN (first 25 lines) ==="
+          head -n 25 "$MAN"
+          echo "=== WiFi check in manifest (must be empty) ==="
+          if grep -iE '(kmod-ath|ath10k|ath11k|wpad|mac80211|cfg80211|wifi-scripts|ipq-wifi)' "$MAN"; then
             echo "::error::WiFi package found in built manifest"
             exit 1
           fi
           echo "=== NSS packages in manifest ==="
-          grep -hE '^(kmod-qca-nss|kmod-nss-ifb|nss-firmware|sqm-scripts-nss)' bin/targets/qualcommax/ipq807x/packages/*.manifest
+          grep -iE '(qca-nss|kmod-nss-ifb|nss-firmware|sqm-scripts-nss)' "$MAN" || {
+            echo "::error::No NSS packages found in built manifest"; exit 1;
+          }
           cp bin/targets/qualcommax/ipq807x/*xiaomi_ax3600* ../artifacts/
-          cp bin/targets/qualcommax/ipq807x/packages/*.manifest ../artifacts/
           cp .config ../artifacts/config.ax3600-nowifi
           cd ../artifacts
           sha256sum * > SHA256SUMS
